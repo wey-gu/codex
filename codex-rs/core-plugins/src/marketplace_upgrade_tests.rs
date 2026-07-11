@@ -4,9 +4,65 @@ use codex_config::ConfigLayerSource;
 use codex_config::ConfigRequirements;
 use codex_config::ConfigRequirementsToml;
 use pretty_assertions::assert_eq;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::Barrier;
 use tempfile::TempDir;
+
+#[test]
+fn stale_upgrade_cleanup_preserves_other_staging_entries() {
+    let staging_parent = TempDir::new().expect("create staging parent");
+    let stale_upgrade = staging_parent.path().join("marketplace-upgrade-stale");
+    let backup = staging_parent.path().join("marketplace-backup-stale");
+    let unrelated = staging_parent.path().join("unrelated");
+    for path in [&stale_upgrade, &backup, &unrelated] {
+        std::fs::create_dir(path).expect("create staging entry");
+        std::fs::write(path.join("payload"), "keep or remove").expect("write staging payload");
+    }
+
+    remove_stale_marketplace_upgrade_dirs(
+        staging_parent.path(),
+        SystemTime::now() + Duration::from_secs(1),
+    );
+
+    assert!(!stale_upgrade.exists());
+    assert!(backup.exists());
+    assert!(unrelated.exists());
+}
+
+#[test]
+fn stale_upgrade_cleanup_preserves_recent_upgrade() {
+    let staging_parent = TempDir::new().expect("create staging parent");
+    let recent_upgrade = staging_parent.path().join("marketplace-upgrade-recent");
+    std::fs::create_dir(&recent_upgrade).expect("create recent upgrade");
+
+    remove_stale_marketplace_upgrade_dirs(staging_parent.path(), SystemTime::UNIX_EPOCH);
+
+    assert!(recent_upgrade.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn stale_upgrade_cleanup_does_not_follow_symlinks() {
+    let staging_parent = TempDir::new().expect("create staging parent");
+    let target = TempDir::new().expect("create symlink target");
+    std::fs::write(target.path().join("payload"), "keep").expect("write target payload");
+    symlink(
+        target.path(),
+        staging_parent.path().join("marketplace-upgrade-link"),
+    )
+    .expect("create staging symlink");
+
+    remove_stale_marketplace_upgrade_dirs(
+        staging_parent.path(),
+        SystemTime::now() + Duration::from_secs(1),
+    );
+
+    assert!(target.path().join("payload").exists());
+}
 
 #[test]
 fn readback_ignores_unrelated_malformed_marketplace() {
@@ -85,6 +141,58 @@ source = {good_url:?}
                 .expect("installed marketplace root")
         ]
     );
+}
+
+#[test]
+fn concurrent_upgrades_serialize_and_skip_stale_config_snapshot() {
+    let codex_home = TempDir::new().expect("create Codex home");
+    let remote_repo = TempDir::new().expect("create remote repository");
+    init_marketplace_repo(remote_repo.path(), "good");
+    let source = url::Url::from_directory_path(remote_repo.path())
+        .expect("remote repository URL")
+        .to_string();
+    let config = format!(
+        r#"
+[marketplaces.good]
+source_type = "git"
+source = {source:?}
+"#
+    );
+    std::fs::write(codex_home.path().join(CONFIG_TOML_FILE), &config).expect("write config");
+    let start = Arc::new(Barrier::new(2));
+
+    let (left, right) = std::thread::scope(|scope| {
+        let codex_home_path = codex_home.path();
+        let config = config.as_str();
+        let left_start = Arc::clone(&start);
+        let left = scope.spawn(move || {
+            let stack = config_layer_stack(codex_home_path, config);
+            left_start.wait();
+            upgrade_configured_git_marketplaces(
+                codex_home_path,
+                &stack,
+                /*marketplace_name*/ Some("good"),
+            )
+        });
+        let right_start = Arc::clone(&start);
+        let right = scope.spawn(move || {
+            let stack = config_layer_stack(codex_home_path, config);
+            right_start.wait();
+            upgrade_configured_git_marketplaces(
+                codex_home_path,
+                &stack,
+                /*marketplace_name*/ Some("good"),
+            )
+        });
+        (
+            left.join().expect("left upgrade thread"),
+            right.join().expect("right upgrade thread"),
+        )
+    });
+
+    assert!(left.errors.is_empty());
+    assert!(right.errors.is_empty());
+    assert_eq!(left.upgraded_roots.len() + right.upgraded_roots.len(), 1);
 }
 
 #[test]

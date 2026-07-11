@@ -18,10 +18,16 @@ use codex_config::types::MarketplaceConfig;
 use codex_config::types::MarketplaceSourceType;
 use codex_plugin::validate_plugin_segment;
 use codex_utils_absolute_path::AbsolutePathBuf;
+use std::fs::File;
 use std::path::Path;
 use std::time::Duration;
+use std::time::SystemTime;
+use tracing::warn;
 
 const MARKETPLACE_UPGRADE_GIT_TIMEOUT: Duration = Duration::from_secs(30);
+const MARKETPLACE_UPGRADE_LOCK_FILE: &str = ".tmp/marketplaces.upgrade.lock";
+// This exceeds the complete bounded Git sequence while still reclaiming interrupted upgrades.
+const MARKETPLACE_UPGRADE_STALE_TEMP_DIR_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfiguredMarketplaceUpgradeError {
@@ -95,6 +101,27 @@ pub fn upgrade_configured_git_marketplaces(
         .collect::<Vec<_>>();
     selected_marketplaces.sort_unstable();
     selected_marketplaces.dedup();
+    let _upgrade_guard = match lock_configured_marketplace_upgrades(codex_home) {
+        Ok(upgrade_guard) => upgrade_guard,
+        Err(message) => {
+            errors.extend(marketplaces.iter().map(|marketplace| {
+                ConfiguredMarketplaceUpgradeError {
+                    marketplace_name: marketplace.name.clone(),
+                    message: message.clone(),
+                }
+            }));
+            return ConfiguredMarketplaceUpgradeOutcome {
+                selected_marketplaces,
+                upgraded_roots: Vec::new(),
+                errors,
+            };
+        }
+    };
+    let stale_before = SystemTime::now()
+        .checked_sub(MARKETPLACE_UPGRADE_STALE_TEMP_DIR_MAX_AGE)
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    remove_stale_marketplace_upgrade_dirs(&install_root.join(".staging"), stale_before);
+
     let mut upgraded_roots = Vec::new();
     let policy = MarketplacePolicy::from_requirements(config_layer_stack.requirements());
     for marketplace in marketplaces {
@@ -109,6 +136,17 @@ pub fn upgrade_configured_git_marketplaces(
                     continue;
                 }
             };
+        match read_configured_git_marketplace(codex_home, &marketplace.name) {
+            Ok(Some(current)) if current == marketplace => {}
+            Ok(_) => continue,
+            Err(message) => {
+                errors.push(ConfiguredMarketplaceUpgradeError {
+                    marketplace_name: marketplace.name,
+                    message,
+                });
+                continue;
+            }
+        }
         match upgrade_configured_git_marketplace(
             codex_home,
             &install_root,
@@ -279,6 +317,82 @@ fn upgrade_configured_git_marketplace(
     AbsolutePathBuf::try_from(destination)
         .map(Some)
         .map_err(|err| format!("upgraded marketplace path is not absolute: {err}"))
+}
+
+fn lock_configured_marketplace_upgrades(codex_home: &Path) -> Result<File, String> {
+    let lock_path = codex_home.join(MARKETPLACE_UPGRADE_LOCK_FILE);
+    let Some(lock_parent) = lock_path.parent() else {
+        return Err(format!(
+            "failed to determine configured marketplace upgrade lock parent for {}",
+            lock_path.display()
+        ));
+    };
+    std::fs::create_dir_all(lock_parent).map_err(|err| {
+        format!(
+            "failed to create configured marketplace upgrade lock directory {}: {err}",
+            lock_parent.display()
+        )
+    })?;
+    let lock_file = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|err| {
+            format!(
+                "failed to open configured marketplace upgrade lock {}: {err}",
+                lock_path.display()
+            )
+        })?;
+    lock_file.lock().map_err(|err| {
+        format!(
+            "failed to lock configured marketplace upgrades at {}: {err}",
+            lock_path.display()
+        )
+    })?;
+    Ok(lock_file)
+}
+
+fn remove_stale_marketplace_upgrade_dirs(staging_parent: &Path, stale_before: SystemTime) {
+    let entries = match std::fs::read_dir(staging_parent) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => {
+            warn!(
+                error = %err,
+                path = %staging_parent.display(),
+                "failed to list configured marketplace staging directory"
+            );
+            return;
+        }
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_upgrade_dir = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("marketplace-upgrade-"));
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !is_upgrade_dir || !file_type.is_dir() || file_type.is_symlink() {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|metadata| metadata.modified()) else {
+            continue;
+        };
+        if modified > stale_before {
+            continue;
+        }
+        if let Err(err) = std::fs::remove_dir_all(&path) {
+            warn!(
+                error = %err,
+                path = %path.display(),
+                "failed to remove stale configured marketplace upgrade directory"
+            );
+        }
+    }
 }
 fn ensure_configured_git_marketplace_unchanged(
     codex_home: &Path,
